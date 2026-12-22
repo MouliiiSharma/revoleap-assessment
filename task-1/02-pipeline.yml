@@ -1,0 +1,67 @@
+# Untested. "make test" is pseudocode.
+name: release
+on:
+  push:
+    branches: [main]
+concurrency: release
+permissions:
+  contents: read
+  id-token: write
+env:
+  AWS_REGION: ap-south-1
+  REPO: placement-api
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make test   # pseudocode
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - id: push
+        run: |
+          URI=${{ steps.ecr.outputs.registry }}/$REPO
+          docker build -t $URI:$GITHUB_SHA .
+          docker push $URI:$GITHUB_SHA
+          echo "image=$(docker inspect --format='{{index .RepoDigests 0}}' $URI:$GITHUB_SHA)" >> "$GITHUB_OUTPUT"
+
+  staging:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+      - run: bash deploy.sh placement-staging "${{ needs.build.outputs.image }}" "${{ vars.HEALTH_URL }}"
+
+  production:
+    needs: [build, staging]
+    runs-on: ubuntu-latest
+    environment: production   # manual approval
+    steps:
+      - name: Block releases around the 09:00 peak (08:30-09:45 IST)
+        run: |
+          now=$(TZ=Asia/Kolkata date +%H%M)
+          if [[ $now > 0829 && $now < 0946 ]]; then echo "Release freeze"; exit 1; fi
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+      - run: bash deploy.sh placement-production "${{ needs.build.outputs.image }}" "${{ vars.HEALTH_URL }}"
